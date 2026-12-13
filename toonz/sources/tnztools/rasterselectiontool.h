@@ -202,6 +202,7 @@ class RasterSelectionTool final : public SelectionTool {
                               const TMouseEvent &e) override;
 
   void drawFloatingSelection();
+  void batchScaleDrawings(bool wholeLevel);
 
 public:
   RasterSelectionTool(int targetType);
@@ -221,6 +222,7 @@ public:
   void leftButtonDoubleClick(const TPointD &, const TMouseEvent &e) override;
 
   void draw() override;
+  void addContextMenuItems(QMenu *menu) override;
 
   TSelection *getSelection() override;
   bool isSelectionEmpty() override;
