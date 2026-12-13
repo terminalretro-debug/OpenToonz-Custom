@@ -52,17 +52,17 @@ public:
         .arg(static_cast<int>(m_frames.size()));
   }
 
-  void apply(bool transformed) const {
+  bool apply(bool transformed) const {
     // Validate all destinations before touching any pixels.
     std::vector<TToonzImageP> images;
     images.reserve(m_frames.size());
     for (const auto &frame : m_frames) {
-      if (!m_level->isFid(frame.fid)) return;
+      if (!m_level->isFid(frame.fid)) return false;
       TToonzImageP image = m_level->getFullsampledFrame(
           frame.fid, ImageManager::toBeModified);
       if (!image || !image->getRaster() ||
           image->getRaster()->getSize() != frame.before->getSize())
-        return;
+        return false;
       images.push_back(image);
     }
 
@@ -73,7 +73,7 @@ public:
     }
 
     auto *app = TTool::getApplication();
-    if (!app) return;
+    if (!app) return true;
     m_level->setDirtyFlag(true);
     app->getCurrentScene()->setDirtyFlag(true);
     auto *tool = app->getCurrentTool()->getTool();
@@ -83,6 +83,7 @@ public:
       tool->invalidate();
     }
     app->getCurrentXsheet()->notifyXsheetChanged();
+    return true;
   }
 
   void undo() const override { apply(false); }
@@ -1207,7 +1208,7 @@ void RasterSelectionTool::batchScaleDrawings(bool wholeLevel) {
       if (!image || !image->getRaster())
         throw std::runtime_error("Drawing could not be loaded");
       TRasterP before = image->getRaster()->clone();
-      TRasterP after = TRasterCM32P(size);
+      TRasterP after = (TRasterP)TRasterCM32P(size);
       distort(after, before, distortion, TPoint(),
               getNoAntialiasingValue() ? TRop::ClosestPixel : TRop::Bilinear);
       frames.push_back({fid, before, after});
@@ -1219,7 +1220,10 @@ void RasterSelectionTool::batchScaleDrawings(bool wholeLevel) {
     m_rasterSelection.selectNone();
     m_bboxs.clear();
     m_centers.clear();
-    undo->redo();
+    if (!undo->apply(true)) {
+      QMessageBox::warning(parent, title, tr("A destination drawing changed; no pixels were edited."));
+      return;
+    }
     TUndoManager::manager()->add(undo.release());
     invalidate();
   } catch (...) {
