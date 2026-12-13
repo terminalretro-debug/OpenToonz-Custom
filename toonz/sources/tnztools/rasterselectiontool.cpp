@@ -11,9 +11,86 @@
 #include "toonzqt/tselectionhandle.h"
 #include "toonzqt/imageutils.h"
 #include "toonz/txshlevelhandle.h"
+#include "toonz/tframehandle.h"
+#include "toonz/txsheethandle.h"
+#include "toonz/tscenehandle.h"
+#include <QApplication>
+#include <QInputDialog>
+#include <QMessageBox>
+#include <QMenu>
+#include <memory>
+#include <set>
+#include <stdexcept>
+#include <utility>
 
 using namespace ToolUtils;
 using namespace DragSelectionTool;
+
+namespace {
+
+// Keep the original image object, palette, DPI and canvas dimensions.
+// Undo snapshots contain only the original and transformed indexed pixels.
+struct BatchScaleFrame {
+  TFrameId fid;
+  TRasterP before;
+  TRasterP after;
+};
+
+class UndoBatchRasterScale final : public TUndo {
+  TXshSimpleLevelP m_level;
+  std::vector<BatchScaleFrame> m_frames;
+  int m_bytes;
+
+public:
+  UndoBatchRasterScale(TXshSimpleLevel *level,
+                       std::vector<BatchScaleFrame> frames, int bytes)
+      : m_level(level), m_frames(std::move(frames)), m_bytes(bytes) {}
+
+  int getSize() const override { return sizeof(*this) + m_bytes; }
+  QString getHistoryString() override {
+    return QObject::tr("Batch Scale Toonz Raster Drawings (%1)")
+        .arg(static_cast<int>(m_frames.size()));
+  }
+
+  void apply(bool transformed) const {
+    // Validate all destinations before touching any pixels.
+    std::vector<TToonzImageP> images;
+    images.reserve(m_frames.size());
+    for (const auto &frame : m_frames) {
+      if (!m_level->isFid(frame.fid)) return;
+      TToonzImageP image = m_level->getFullsampledFrame(
+          frame.fid, ImageManager::toBeModified);
+      if (!image || !image->getRaster() ||
+          image->getRaster()->getSize() != frame.before->getSize())
+        return;
+      images.push_back(image);
+    }
+
+    for (size_t i = 0; i < m_frames.size(); ++i) {
+      const auto &frame = m_frames[i];
+      images[i]->getRaster()->copy(transformed ? frame.after : frame.before);
+      ToolUtils::updateSaveBox(m_level, frame.fid);
+    }
+
+    auto *app = TTool::getApplication();
+    if (!app) return;
+    m_level->setDirtyFlag(true);
+    app->getCurrentScene()->setDirtyFlag(true);
+    auto *tool = app->getCurrentTool()->getTool();
+    if (tool) {
+      for (const auto &frame : m_frames)
+        tool->notifyImageChanged(frame.fid, m_level.getPointer());
+      tool->invalidate();
+    }
+    app->getCurrentXsheet()->notifyXsheetChanged();
+  }
+
+  void undo() const override { apply(false); }
+  void redo() const override { apply(true); }
+};
+
+}  // namespace
+
 
 //=============================================================================
 // RasterFreeDeformer
@@ -1032,6 +1109,125 @@ bool RasterSelectionTool::onPropertyChanged(std::string propertyName) {
 }
 
 //-----------------------------------------------------------------------------
+
+
+void RasterSelectionTool::addContextMenuItems(QMenu *menu) {
+  if (!(m_targetType & ToonzImage)) return;
+  menu->addSeparator();
+  auto *selected = menu->addAction(tr("Batch Scale Selected Drawings..."));
+  auto *whole = menu->addAction(tr("Batch Scale Whole Level..."));
+  selected->setEnabled(!isFloating() && !getSelectedFrames().empty());
+  whole->setEnabled(!isFloating());
+  QObject::connect(selected, &QAction::triggered, menu,
+                   [this]() { batchScaleDrawings(false); });
+  QObject::connect(whole, &QAction::triggered, menu,
+                   [this]() { batchScaleDrawings(true); });
+}
+
+void RasterSelectionTool::batchScaleDrawings(bool wholeLevel) {
+  QWidget *parent = QApplication::activeWindow();
+  const QString title = tr("Batch Scale Toonz Raster Drawings");
+  auto *app = TTool::getApplication();
+  if (!app || isFloating() || !m_rasterSelection.isEditable()) return;
+  TXshSimpleLevel *level = app->getCurrentLevel()->getSimpleLevel();
+  if (!level || level->isReadOnly()) return;
+
+  // Selected drawing IDs are supplied by the existing multi-frame selection
+  // machinery. Restrict the operation to the active level.
+  const auto allFids = level->getFids();
+  const auto selectedFids = getSelectedFrames();
+  std::vector<TFrameId> fids;
+  for (const auto &fid : allFids)
+    if (wholeLevel || selectedFids.count(fid)) fids.push_back(fid);
+  if (fids.empty()) {
+    QMessageBox::information(parent, title, tr("No drawings selected."));
+    return;
+  }
+
+  bool accepted = false;
+  const double percent = QInputDialog::getDouble(
+      parent, title,
+      tr("Scale all artwork in %1 unique drawing(s) around the shared "
+         "canvas center. Canvas size stays unchanged. All exposures of "
+         "these drawings are affected. Scale (%):")
+          .arg(static_cast<int>(fids.size())),
+      80.0, 10.0, 100.0, 1, &accepted);
+  if (!accepted || percent == 100.0) return;
+
+  // First prototype: equal-sized, full-resolution TLV frames only.
+  // Cap the two in-memory undo snapshots to avoid very large undo records.
+  constexpr long long maxBytes = 512LL * 1024 * 1024;
+  long long bytes = 0;
+  TDimension size;
+  try {
+    for (const auto &fid : fids) {
+      if (level->isFrameReadOnly(fid)) {
+        QMessageBox::warning(parent, title, tr("A drawing is read-only."));
+        return;
+      }
+      TToonzImageP image =
+          level->getFullsampledFrame(fid, ImageManager::none);
+      if (!image || !image->getRaster() || image->getSubsampling() != 1) {
+        QMessageBox::warning(parent, title,
+                             tr("Only full-resolution Toonz Raster drawings "
+                                "are supported."));
+        return;
+      }
+      auto ras = image->getRaster();
+      if (bytes == 0) size = ras->getSize();
+      if (size != ras->getSize() || size.lx <= 0 || size.ly <= 0) {
+        QMessageBox::warning(parent, title,
+                             tr("All drawings must have the same canvas size."));
+        return;
+      }
+      bytes += 2LL * size.lx * size.ly * ras->getPixelSize();
+      if (bytes > maxBytes) {
+        QMessageBox::warning(
+            parent, title,
+            tr("This experimental build limits batch undo snapshots to "
+               "512 MiB. Select fewer unique drawings."));
+        return;
+      }
+    }
+
+    const TPointD pivot(0.5 * size.lx, 0.5 * size.ly);
+    const TAffine affine = TScale(pivot, percent / 100.0);
+    const TRectD rect(TPointD(), TPointD(size.lx, size.ly));
+    BilinearDistorterBase distortion(
+        rect.getP00(), rect.getP10(), rect.getP01(), rect.getP11(),
+        affine * rect.getP00(), affine * rect.getP10(),
+        affine * rect.getP01(), affine * rect.getP11());
+
+    std::vector<BatchScaleFrame> frames;
+    frames.reserve(fids.size());
+    // Prepare every result before the application is allowed to edit a frame.
+    for (const auto &fid : fids) {
+      TToonzImageP image =
+          level->getFullsampledFrame(fid, ImageManager::none);
+      if (!image || !image->getRaster())
+        throw std::runtime_error("Drawing could not be loaded");
+      TRasterP before = image->getRaster()->clone();
+      TRasterP after = TRasterCM32P(size);
+      distort(after, before, distortion, TPoint(),
+              getNoAntialiasingValue() ? TRop::ClosestPixel : TRop::Bilinear);
+      frames.push_back({fid, before, after});
+    }
+
+    std::unique_ptr<UndoBatchRasterScale> undo(
+        new UndoBatchRasterScale(level, std::move(frames),
+                                 static_cast<int>(bytes)));
+    m_rasterSelection.selectNone();
+    m_bboxs.clear();
+    m_centers.clear();
+    undo->redo();
+    TUndoManager::manager()->add(undo.release());
+    invalidate();
+  } catch (...) {
+    QMessageBox::warning(parent, title,
+                         tr("Batch scale could not be completed. "
+                            "Inspect the test level before saving."));
+  }
+}
 
 void RasterSelectionTool::updateTranslation() {
   if (m_targetType & ToonzImage)
